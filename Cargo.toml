@@ -1,0 +1,9 @@
+[package]
+name = "torcular-freetype"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "FreeType outline hinting bridge (pdfium's glyph pipeline); the only crate that touches the C API."
+
+[dependencies]
+freetype-sys = "0.23"

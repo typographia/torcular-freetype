@@ -1,0 +1,214 @@
+//! FreeType outline hinting bridge.
+//!
+//! pdfium's glyph pipeline (cfx_face.cpp:967-1250) renders text from
+//! FreeType-hinted outlines: the face sits at a FIXED 64px
+//! (`FT_Set_Pixel_Sizes(face, 64, 64)`), the requested size rides in the
+//! transform matrix (`matrix.a / 64` in 16.16), TrueType-outline faces
+//! load hinted (`FT_LOAD_NO_BITMAP | FT_LOAD_PEDANTIC`, no NO_HINTING)
+//! while CFF/Type1 faces add `FT_LOAD_NO_HINTING`, and FreeType applies
+//! `FT_Set_Transform` after hinting.  This crate reproduces exactly that
+//! for Torcular's TrueType outlines and nothing else — the rasteriser
+//! stays Torcular's.
+//!
+//! This is the only crate allowed to touch the FreeType C API (the
+//! workspace forbids `unsafe`); the surface it exposes is safe.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// One outline callback event, in 26.6 FreeType units divided by 64
+/// (i.e. text-space units for the requested size).
+pub enum OutlineEvent {
+    MoveTo(f64, f64),
+    LineTo(f64, f64),
+    QuadTo(f64, f64, f64, f64),
+    CubicTo(f64, f64, f64, f64, f64, f64),
+}
+
+struct FaceEntry {
+    face: freetype_sys::FT_Face,
+}
+
+thread_local! {
+    static FREETYPE: RefCell<FtState> = RefCell::new(FtState::default());
+}
+
+#[derive(Default)]
+struct FtState {
+    library: Option<freetype_sys::FT_Library>,
+    /// Faces keyed by the font bytes' heap address; a viewer releasing a
+    /// font frees the bytes and the address can be recycled, so the caller
+    /// must `evict_face` when a font's bytes go away.
+    faces: HashMap<usize, FaceEntry>,
+}
+
+extern "C" fn move_to(to: *const freetype_sys::FT_Vector, user: *mut std::ffi::c_void) -> i32 {
+    let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
+    let to = unsafe { &*to };
+    events.push(OutlineEvent::MoveTo(
+        to.x as f64 / 64.0,
+        to.y as f64 / 64.0,
+    ));
+    0
+}
+
+extern "C" fn line_to(to: *const freetype_sys::FT_Vector, user: *mut std::ffi::c_void) -> i32 {
+    let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
+    let to = unsafe { &*to };
+    events.push(OutlineEvent::LineTo(
+        to.x as f64 / 64.0,
+        to.y as f64 / 64.0,
+    ));
+    0
+}
+
+extern "C" fn conic_to(
+    control: *const freetype_sys::FT_Vector,
+    to: *const freetype_sys::FT_Vector,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
+    let (control, to) = unsafe { (&*control, &*to) };
+    events.push(OutlineEvent::QuadTo(
+        control.x as f64 / 64.0,
+        control.y as f64 / 64.0,
+        to.x as f64 / 64.0,
+        to.y as f64 / 64.0,
+    ));
+    0
+}
+
+extern "C" fn cubic_to(
+    control1: *const freetype_sys::FT_Vector,
+    control2: *const freetype_sys::FT_Vector,
+    to: *const freetype_sys::FT_Vector,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
+    let (control1, control2, to) = unsafe { (&*control1, &*control2, &*to) };
+    events.push(OutlineEvent::CubicTo(
+        control1.x as f64 / 64.0,
+        control1.y as f64 / 64.0,
+        control2.x as f64 / 64.0,
+        control2.y as f64 / 64.0,
+        to.x as f64 / 64.0,
+        to.y as f64 / 64.0,
+    ));
+    0
+}
+
+/// Decodes `gid` from `font_data` the way pdfium does and returns the
+/// hinted (or unhinted) outline events in text-space units.  `scale` is
+/// the requested em size; the face sits at 64px and the transform carries
+/// `scale / 64`, mirroring pdfium's fixed-size face + matrix.  `hinted`
+/// mirrors pdfium's `IsTtOt()` gate (TrueType hints, CFF does not) — the
+/// caller decides.
+pub fn glyph_outline_events(
+    font_data: &[u8],
+    gid: u32,
+    scale: f64,
+    hinted: bool,
+) -> Option<Vec<OutlineEvent>> {
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        let library = *state.library.get_or_insert_with(|| {
+            let mut library: freetype_sys::FT_Library = std::ptr::null_mut();
+            let error = unsafe { freetype_sys::FT_Init_FreeType(&mut library) };
+            if error != 0 {
+                return std::ptr::null_mut();
+            }
+            library
+        });
+        if library.is_null() {
+            return None;
+        }
+        let key = font_data.as_ptr() as usize;
+        let face = if let Some(entry) = state.faces.get(&key) {
+            entry.face
+        } else {
+            let mut face: freetype_sys::FT_Face = std::ptr::null_mut();
+            let error = unsafe {
+                freetype_sys::FT_New_Memory_Face(
+                    library,
+                    font_data.as_ptr(),
+                    font_data.len() as i64,
+                    0,
+                    &mut face,
+                )
+            };
+            if error != 0 || face.is_null() {
+                return None;
+            }
+            unsafe {
+                // pdfium's fixed face size (cfx_face.cpp:555).
+                freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64);
+            }
+            state.faces.insert(key, FaceEntry { face });
+            face
+        };
+        // The transform carries the requested size: matrix.a = scale / 64
+        // in 16.16 (pdfium cfx_face.cpp:1182-1185).
+        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as i64;
+        let mut matrix = freetype_sys::FT_Matrix {
+            xx: fixed(scale),
+            xy: 0,
+            yx: 0,
+            yy: fixed(scale),
+        };
+        let mut zero = freetype_sys::FT_Vector { x: 0, y: 0 };
+        unsafe {
+            freetype_sys::FT_Set_Transform(face, &mut matrix, &mut zero);
+            let mut load_flags =
+                freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
+            if !hinted {
+                load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
+            }
+            let mut error = freetype_sys::FT_Load_Glyph(face, gid, load_flags);
+            if error != 0 && hinted {
+                // pdfium's retry (cfx_face.cpp:1216-1223).
+                load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
+                load_flags &= !freetype_sys::FT_LOAD_PEDANTIC;
+                error = freetype_sys::FT_Load_Glyph(face, gid, load_flags);
+            }
+            if error != 0 {
+                return None;
+            }
+            let slot = (*face).glyph;
+            if slot.is_null() || (*slot).format != freetype_sys::FT_GLYPH_FORMAT_OUTLINE {
+                return None;
+            }
+            let outline: *mut freetype_sys::FT_Outline = &mut (*slot).outline;
+            let funcs = freetype_sys::FT_Outline_Funcs {
+                move_to: move_to as freetype_sys::FT_Outline_MoveToFunc,
+                line_to: line_to as freetype_sys::FT_Outline_LineToFunc,
+                conic_to: conic_to as freetype_sys::FT_Outline_ConicToFunc,
+                cubic_to: cubic_to as freetype_sys::FT_Outline_CubicToFunc,
+                shift: 0,
+                delta: 0,
+            };
+            let mut events: Vec<OutlineEvent> = Vec::new();
+            let user = &mut events as *mut Vec<OutlineEvent> as *mut std::ffi::c_void;
+            let error =
+                freetype_sys::FT_Outline_Decompose(outline, &funcs, user);
+            if error != 0 {
+                return None;
+            }
+            Some(events)
+        }
+    })
+}
+
+/// Drops a cached face when its font bytes go away (the address may be
+/// recycled by a different document).
+pub fn evict_face(font_data: &[u8]) {
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(entry) = state.faces.remove(&(font_data.as_ptr() as usize)) {
+            unsafe {
+                freetype_sys::FT_Done_Face(entry.face);
+            }
+        }
+    });
+}
