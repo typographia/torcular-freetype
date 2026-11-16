@@ -200,6 +200,174 @@ pub fn glyph_outline_events(
     })
 }
 
+
+/// One rasterised glyph bitmap, in the pixel grid FreeType produced.
+pub struct GlyphBitmap {
+    /// FreeType's bitmap width.  LCD bitmaps count subpixel columns, so the
+    /// pixel width is `width / 3` (FT multiplies the width by three for
+    /// `FT_RENDER_MODE_LCD`).
+    pub width: u32,
+    pub rows: u32,
+    /// Row stride in bytes; LCD bitmaps store 3 bytes per pixel.
+    pub pitch: u32,
+    /// Placement of the bitmap relative to the (sub)pixel origin.
+    pub left: i32,
+    pub top: i32,
+    /// True for `FT_RENDER_MODE_LCD` (3 bytes per pixel), false for the
+    /// 8-bit normal antialiasing mask.
+    pub lcd: bool,
+    pub data: Vec<u8>,
+}
+
+/// Rasterises `gid` the way pdfium does: the face sits at 64px, the
+/// requested glyph transform rides in `FT_Set_Transform` (em units ->
+/// device pixels, divided by 64 in 16.16), hinted TrueType faces load
+/// hinted and CFF/Type1 faces unhinted, and the outline is rendered with
+/// `FT_RENDER_MODE_LCD` (pdfium's display-device text path) or
+/// `FT_RENDER_MODE_NORMAL`.
+pub fn glyph_bitmap(
+    font_data: &[u8],
+    gid: u32,
+    em_to_device: [f64; 4],
+    hinted: bool,
+    lcd: bool,
+) -> Option<GlyphBitmap> {
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        let library = *state.library.get_or_insert_with(|| {
+            let mut library: freetype_sys::FT_Library = std::ptr::null_mut();
+            if unsafe { freetype_sys::FT_Init_FreeType(&mut library) } != 0 {
+                return std::ptr::null_mut();
+            }
+            library
+        });
+        if library.is_null() {
+            return None;
+        }
+        let key = font_data.as_ptr() as usize;
+        let face = if let Some(entry) = state.faces.get(&key) {
+            entry.face
+        } else {
+            let mut face: freetype_sys::FT_Face = std::ptr::null_mut();
+            let error = unsafe {
+                freetype_sys::FT_New_Memory_Face(
+                    library,
+                    font_data.as_ptr(),
+                    font_data.len() as i64,
+                    0,
+                    &mut face,
+                )
+            };
+            if error != 0 || face.is_null() {
+                return None;
+            }
+            unsafe {
+                freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64);
+            }
+            state.faces.insert(key, FaceEntry { face });
+            face
+        };
+        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as i64;
+        let mut matrix = freetype_sys::FT_Matrix {
+            xx: fixed(em_to_device[0]),
+            xy: fixed(em_to_device[2]),
+            yx: fixed(em_to_device[1]),
+            yy: fixed(em_to_device[3]),
+        };
+        let mut zero = freetype_sys::FT_Vector { x: 0, y: 0 };
+        unsafe {
+            freetype_sys::FT_Set_Transform(face, &mut matrix, &mut zero);
+            let mut load_flags =
+                freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
+            if !hinted {
+                load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
+            }
+            let mut error = freetype_sys::FT_Load_Glyph(face, gid, load_flags);
+            if error != 0 && hinted {
+                load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
+                load_flags &= !freetype_sys::FT_LOAD_PEDANTIC;
+                error = freetype_sys::FT_Load_Glyph(face, gid, load_flags);
+            }
+            if error != 0 {
+                return None;
+            }
+            if lcd {
+                freetype_sys::FT_Library_SetLcdFilter(
+                    library,
+                    freetype_sys::FT_LCD_FILTER_DEFAULT,
+                );
+            }
+            let mode = if lcd {
+                freetype_sys::FT_RENDER_MODE_LCD
+            } else {
+                freetype_sys::FT_RENDER_MODE_NORMAL
+            };
+            if freetype_sys::FT_Render_Glyph((*face).glyph, mode) != 0 {
+                return None;
+            }
+            let slot = (*face).glyph;
+            if slot.is_null() {
+                return None;
+            }
+            let bitmap = &(*slot).bitmap;
+            if bitmap.width == 0 || bitmap.rows == 0 || bitmap.buffer.is_null() {
+                return None;
+            }
+            let pitch = bitmap.pitch.unsigned_abs();
+            let bytes = pitch as usize * bitmap.rows as usize;
+            let data = std::slice::from_raw_parts(bitmap.buffer, bytes).to_vec();
+            Some(GlyphBitmap {
+                width: bitmap.width as u32,
+                rows: bitmap.rows as u32,
+                pitch,
+                left: (*slot).bitmap_left,
+                top: (*slot).bitmap_top,
+                lcd: u32::from(bitmap.pixel_mode as u8) == freetype_sys::FT_PIXEL_MODE_LCD,
+                data,
+            })
+        }
+    })
+}
+
+/// Maps a Unicode scalar to the face's glyph index (FT_Get_Char_Index).
+pub fn glyph_index(font_data: &[u8], ch: char) -> Option<u32> {
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        let library = *state.library.get_or_insert_with(|| {
+            let mut library: freetype_sys::FT_Library = std::ptr::null_mut();
+            if unsafe { freetype_sys::FT_Init_FreeType(&mut library) } != 0 {
+                return std::ptr::null_mut();
+            }
+            library
+        });
+        if library.is_null() {
+            return None;
+        }
+        let key = font_data.as_ptr() as usize;
+        let face = if let Some(entry) = state.faces.get(&key) {
+            entry.face
+        } else {
+            let mut face: freetype_sys::FT_Face = std::ptr::null_mut();
+            let error = unsafe {
+                freetype_sys::FT_New_Memory_Face(
+                    library,
+                    font_data.as_ptr(),
+                    font_data.len() as i64,
+                    0,
+                    &mut face,
+                )
+            };
+            if error != 0 || face.is_null() {
+                return None;
+            }
+            unsafe { freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64) };
+            state.faces.insert(key, FaceEntry { face });
+            face
+        };
+        let index = unsafe { freetype_sys::FT_Get_Char_Index(face, ch as freetype_sys::FT_ULong) };
+        (index != 0).then_some(index)
+    })
+}
 /// Drops a cached face when its font bytes go away (the address may be
 /// recycled by a different document).
 pub fn evict_face(font_data: &[u8]) {
@@ -211,4 +379,56 @@ pub fn evict_face(font_data: &[u8]) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn liberation_sans() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-content/data/fonts/LiberationSans-Regular.ttf"
+        ))
+        .expect("bundled Liberation Sans")
+    }
+
+    #[test]
+    fn lcd_bitmap_has_three_bytes_per_pixel() {
+        let data = liberation_sans();
+        let gid = glyph_index(&data, 'A').expect("glyph index");
+        let bitmap = glyph_bitmap(&data, gid, [48.0, 0.0, 0.0, 48.0], true, true)
+            .expect("lcd bitmap");
+        assert!(bitmap.lcd);
+        assert!(bitmap.width > 0 && bitmap.rows > 0);
+        assert_eq!(bitmap.width % 3, 0);
+        assert!(bitmap.pitch >= bitmap.width);
+        assert_eq!(bitmap.data.len(), bitmap.pitch as usize * bitmap.rows as usize);
+        assert!(bitmap.data.iter().any(|value| *value != 0));
+    }
+
+    #[test]
+    fn bare_cff_face_loads() {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-content/data/fonts/FoxitSans.cff"
+        ))
+        .expect("bundled Foxit Sans");
+        // Bare CFF has no cmap; glyph 1 must still rasterise through the
+        // CFF driver.
+        let bitmap = glyph_bitmap(&data, 1, [32.0, 0.0, 0.0, 32.0], false, false);
+        eprintln!("bare cff bitmap: {:?}", bitmap.as_ref().map(|b| (b.width, b.rows)));
+        assert!(bitmap.is_some());
+    }
+
+    #[test]
+    fn normal_bitmap_is_eight_bit_coverage() {
+        let data = liberation_sans();
+        let gid = glyph_index(&data, 'A').expect("glyph index");
+        let bitmap = glyph_bitmap(&data, gid, [48.0, 0.0, 0.0, 48.0], true, false)
+            .expect("normal bitmap");
+        assert!(!bitmap.lcd);
+        assert_eq!(bitmap.pitch, bitmap.width);
+        assert!(bitmap.data.iter().any(|value| *value != 0));
+    }
 }
