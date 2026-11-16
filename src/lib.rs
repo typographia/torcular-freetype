@@ -225,12 +225,16 @@ pub struct GlyphBitmap {
 /// hinted and CFF/Type1 faces unhinted, and the outline is rendered with
 /// `FT_RENDER_MODE_LCD` (pdfium's display-device text path) or
 /// `FT_RENDER_MODE_NORMAL`.
+///
+/// No subpixel delta is applied: pdfium's `ScopedFaceTransform` passes a
+/// null delta, so the LCD bitmap always sits on the integer pixel grid and
+/// `CFX_RenderDevice` encodes the fractional origin as the `x_subpixel`
+/// channel phase when it composites the run.
 pub fn glyph_bitmap(
     font_data: &[u8],
     face_index: u32,
     gid: u32,
     em_to_device: [f64; 4],
-    subpixel: [f64; 2],
     hinted: bool,
     lcd: bool,
 ) -> Option<GlyphBitmap> {
@@ -276,14 +280,8 @@ pub fn glyph_bitmap(
             yx: fixed(em_to_device[1]),
             yy: fixed(em_to_device[3]),
         };
-        // Subpixel offset in device pixels, applied after the transform
-        // (FreeType's delta is in 26.6 output units).
-        let mut delta = freetype_sys::FT_Vector {
-            x: (subpixel[0] * 64.0).round() as i64,
-            y: (subpixel[1] * 64.0).round() as i64,
-        };
         unsafe {
-            freetype_sys::FT_Set_Transform(face, &mut matrix, &mut delta);
+            freetype_sys::FT_Set_Transform(face, &mut matrix, std::ptr::null_mut());
             let mut load_flags =
                 freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
             if !hinted {
@@ -408,7 +406,7 @@ mod tests {
     fn lcd_bitmap_has_three_bytes_per_pixel() {
         let data = liberation_sans();
         let gid = glyph_index(&data, 0, 'A').expect("glyph index");
-        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], [0.0, 0.0], true, true)
+        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], true, true)
             .expect("lcd bitmap");
         assert!(bitmap.lcd);
         assert!(bitmap.width > 0 && bitmap.rows > 0);
@@ -427,16 +425,42 @@ mod tests {
         .expect("bundled Foxit Sans");
         // Bare CFF has no cmap; glyph 1 must still rasterise through the
         // CFF driver.
-        let bitmap = glyph_bitmap(&data, 0, 1, [32.0, 0.0, 0.0, 32.0], [0.0, 0.0], false, false);
+        let bitmap = glyph_bitmap(&data, 0, 1, [32.0, 0.0, 0.0, 32.0], false, false);
         eprintln!("bare cff bitmap: {:?}", bitmap.as_ref().map(|b| (b.width, b.rows)));
         assert!(bitmap.is_some());
+    }
+
+    #[test]
+    fn rotated_bitmap_keeps_its_rotation() {
+        // The em -> device matrix is conjugated with diag(1, -1) (negate the
+        // y column and y scale), so a 90-degree text matrix must produce a
+        // bitmap that is taller than it is wide.  Flattening the rotation
+        // (negating only `sy`) would give the untouched upright bitmap.
+        let data = liberation_sans();
+        let gid = glyph_index(&data, 0, 'W').expect("glyph index");
+        let upright = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], true, true)
+            .expect("upright bitmap");
+        let rotated = glyph_bitmap(&data, 0, gid, [0.0, 48.0, -48.0, 0.0], true, true)
+            .expect("rotated bitmap");
+        assert!(
+            upright.width / 3 > upright.rows,
+            "upright {}x{}",
+            upright.width / 3,
+            upright.rows
+        );
+        assert!(
+            rotated.rows > rotated.width / 3,
+            "rotated {}x{}",
+            rotated.width / 3,
+            rotated.rows
+        );
     }
 
     #[test]
     fn normal_bitmap_is_eight_bit_coverage() {
         let data = liberation_sans();
         let gid = glyph_index(&data, 0, 'A').expect("glyph index");
-        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], [0.0, 0.0], true, false)
+        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], true, false)
             .expect("normal bitmap");
         assert!(!bitmap.lcd);
         assert_eq!(bitmap.pitch, bitmap.width);
