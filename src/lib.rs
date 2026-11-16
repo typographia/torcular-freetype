@@ -41,7 +41,7 @@ struct FtState {
     /// Faces keyed by the font bytes' heap address; a viewer releasing a
     /// font frees the bytes and the address can be recycled, so the caller
     /// must `evict_face` when a font's bytes go away.
-    faces: HashMap<usize, FaceEntry>,
+    faces: HashMap<(usize, u32), FaceEntry>,
 }
 
 extern "C" fn move_to(to: *const freetype_sys::FT_Vector, user: *mut std::ffi::c_void) -> i32 {
@@ -124,7 +124,7 @@ pub fn glyph_outline_events(
         if library.is_null() {
             return None;
         }
-        let key = font_data.as_ptr() as usize;
+        let key = (font_data.as_ptr() as usize, 0);
         let face = if let Some(entry) = state.faces.get(&key) {
             entry.face
         } else {
@@ -227,8 +227,10 @@ pub struct GlyphBitmap {
 /// `FT_RENDER_MODE_NORMAL`.
 pub fn glyph_bitmap(
     font_data: &[u8],
+    face_index: u32,
     gid: u32,
     em_to_device: [f64; 4],
+    subpixel: [f64; 2],
     hinted: bool,
     lcd: bool,
 ) -> Option<GlyphBitmap> {
@@ -244,7 +246,7 @@ pub fn glyph_bitmap(
         if library.is_null() {
             return None;
         }
-        let key = font_data.as_ptr() as usize;
+        let key = (font_data.as_ptr() as usize, face_index);
         let face = if let Some(entry) = state.faces.get(&key) {
             entry.face
         } else {
@@ -254,7 +256,7 @@ pub fn glyph_bitmap(
                     library,
                     font_data.as_ptr(),
                     font_data.len() as i64,
-                    0,
+                    face_index as i64,
                     &mut face,
                 )
             };
@@ -274,9 +276,14 @@ pub fn glyph_bitmap(
             yx: fixed(em_to_device[1]),
             yy: fixed(em_to_device[3]),
         };
-        let mut zero = freetype_sys::FT_Vector { x: 0, y: 0 };
+        // Subpixel offset in device pixels, applied after the transform
+        // (FreeType's delta is in 26.6 output units).
+        let mut delta = freetype_sys::FT_Vector {
+            x: (subpixel[0] * 64.0).round() as i64,
+            y: (subpixel[1] * 64.0).round() as i64,
+        };
         unsafe {
-            freetype_sys::FT_Set_Transform(face, &mut matrix, &mut zero);
+            freetype_sys::FT_Set_Transform(face, &mut matrix, &mut delta);
             let mut load_flags =
                 freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
             if !hinted {
@@ -330,7 +337,7 @@ pub fn glyph_bitmap(
 }
 
 /// Maps a Unicode scalar to the face's glyph index (FT_Get_Char_Index).
-pub fn glyph_index(font_data: &[u8], ch: char) -> Option<u32> {
+pub fn glyph_index(font_data: &[u8], face_index: u32, ch: char) -> Option<u32> {
     FREETYPE.with(|state| {
         let mut state = state.borrow_mut();
         let library = *state.library.get_or_insert_with(|| {
@@ -343,7 +350,7 @@ pub fn glyph_index(font_data: &[u8], ch: char) -> Option<u32> {
         if library.is_null() {
             return None;
         }
-        let key = font_data.as_ptr() as usize;
+        let key = (font_data.as_ptr() as usize, face_index);
         let face = if let Some(entry) = state.faces.get(&key) {
             entry.face
         } else {
@@ -353,7 +360,7 @@ pub fn glyph_index(font_data: &[u8], ch: char) -> Option<u32> {
                     library,
                     font_data.as_ptr(),
                     font_data.len() as i64,
-                    0,
+                    face_index as i64,
                     &mut face,
                 )
             };
@@ -370,12 +377,16 @@ pub fn glyph_index(font_data: &[u8], ch: char) -> Option<u32> {
 }
 /// Drops a cached face when its font bytes go away (the address may be
 /// recycled by a different document).
-pub fn evict_face(font_data: &[u8]) {
+    pub fn evict_face(font_data: &[u8]) {
     FREETYPE.with(|state| {
         let mut state = state.borrow_mut();
-        if let Some(entry) = state.faces.remove(&(font_data.as_ptr() as usize)) {
-            unsafe {
-                freetype_sys::FT_Done_Face(entry.face);
+        let ptr = font_data.as_ptr() as usize;
+        let keys: Vec<_> = state.faces.keys().filter(|(p, _)| *p == ptr).copied().collect();
+        for key in keys {
+            if let Some(entry) = state.faces.remove(&key) {
+                unsafe {
+                    freetype_sys::FT_Done_Face(entry.face);
+                }
             }
         }
     });
@@ -396,8 +407,8 @@ mod tests {
     #[test]
     fn lcd_bitmap_has_three_bytes_per_pixel() {
         let data = liberation_sans();
-        let gid = glyph_index(&data, 'A').expect("glyph index");
-        let bitmap = glyph_bitmap(&data, gid, [48.0, 0.0, 0.0, 48.0], true, true)
+        let gid = glyph_index(&data, 0, 'A').expect("glyph index");
+        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], [0.0, 0.0], true, true)
             .expect("lcd bitmap");
         assert!(bitmap.lcd);
         assert!(bitmap.width > 0 && bitmap.rows > 0);
@@ -416,7 +427,7 @@ mod tests {
         .expect("bundled Foxit Sans");
         // Bare CFF has no cmap; glyph 1 must still rasterise through the
         // CFF driver.
-        let bitmap = glyph_bitmap(&data, 1, [32.0, 0.0, 0.0, 32.0], false, false);
+        let bitmap = glyph_bitmap(&data, 0, 1, [32.0, 0.0, 0.0, 32.0], [0.0, 0.0], false, false);
         eprintln!("bare cff bitmap: {:?}", bitmap.as_ref().map(|b| (b.width, b.rows)));
         assert!(bitmap.is_some());
     }
@@ -424,8 +435,8 @@ mod tests {
     #[test]
     fn normal_bitmap_is_eight_bit_coverage() {
         let data = liberation_sans();
-        let gid = glyph_index(&data, 'A').expect("glyph index");
-        let bitmap = glyph_bitmap(&data, gid, [48.0, 0.0, 0.0, 48.0], true, false)
+        let gid = glyph_index(&data, 0, 'A').expect("glyph index");
+        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], [0.0, 0.0], true, false)
             .expect("normal bitmap");
         assert!(!bitmap.lcd);
         assert_eq!(bitmap.pitch, bitmap.width);
