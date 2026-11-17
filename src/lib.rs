@@ -201,6 +201,73 @@ pub fn glyph_outline_events(
 }
 
 
+/// Sets a multiple-master face's design coordinates the way pdfium does for a
+/// generic substitute (cfx_face.cpp:2095-2130 AdjustVariationParams): the
+/// first axis is the weight and the second the width, solved so the glyph's
+/// advance matches the requested width (thousandths of an em).  A zero value
+/// leaves the axis at its default.
+unsafe fn set_mm_design(
+    library: freetype_sys::FT_Library,
+    face: freetype_sys::FT_Face,
+    gid: u32,
+    weight: i32,
+    dest_width: f64,
+) {
+    if !freetype_sys::FT_HAS_MULTIPLE_MASTERS(face) {
+        return;
+    }
+    let mut var: *mut freetype_sys::FT_MM_Var = std::ptr::null_mut();
+    if freetype_sys::FT_Get_MM_Var(face, &mut var) != 0 || var.is_null() {
+        return;
+    }
+    if (*var).num_axis < 2 {
+        freetype_sys::FT_Done_MM_Var(library, var);
+        return;
+    }
+    let axis = (*var).axis;
+    let def0 = (*axis).def / 65536;
+    let def1 = (*axis.add(1)).def / 65536;
+    let min1 = (*axis.add(1)).minimum / 65536;
+    let max1 = (*axis.add(1)).maximum / 65536;
+    let mut coords: [freetype_sys::FT_Fixed; 2] = [
+        if weight > 0 {
+            weight as freetype_sys::FT_Fixed
+        } else {
+            def0 as freetype_sys::FT_Fixed
+        },
+        def1 as freetype_sys::FT_Fixed,
+    ];
+    if dest_width > 0.0 {
+        let upem = i64::from((*face).units_per_EM).max(1);
+        let advance = |coords: &mut [freetype_sys::FT_Fixed; 2]| -> i64 {
+            freetype_sys::FT_Set_MM_Design_Coordinates(face, 2, coords.as_ptr());
+            freetype_sys::FT_Load_Glyph(
+                face,
+                gid,
+                freetype_sys::FT_LOAD_NO_SCALE
+                    | freetype_sys::FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH,
+            );
+            let glyph = (*face).glyph;
+            if glyph.is_null() {
+                return 0;
+            }
+            i64::from((*glyph).metrics.horiAdvance) * 1000 / upem
+        };
+        coords[1] = min1 as freetype_sys::FT_Fixed;
+        let min_width = advance(&mut coords);
+        coords[1] = max1 as freetype_sys::FT_Fixed;
+        let max_width = advance(&mut coords);
+        if min_width != max_width {
+            let target = dest_width.round() as i64;
+            coords[1] = (min1
+                + (max1 - min1) * (target - min_width) / (max_width - min_width))
+                as freetype_sys::FT_Fixed;
+        }
+    }
+    freetype_sys::FT_Set_MM_Design_Coordinates(face, 2, coords.as_ptr());
+    freetype_sys::FT_Done_MM_Var(library, var);
+}
+
 /// One rasterised glyph bitmap, in the pixel grid FreeType produced.
 pub struct GlyphBitmap {
     /// FreeType's bitmap width.  LCD bitmaps count subpixel columns, so the
@@ -237,6 +304,22 @@ pub fn glyph_bitmap(
     em_to_device: [f64; 4],
     hinted: bool,
     lcd: bool,
+) -> Option<GlyphBitmap> {
+    glyph_bitmap_mm(font_data, face_index, gid, em_to_device, hinted, lcd, None)
+}
+
+/// The same rasteriser with a multiple-master design vector: (weight, width)
+/// in thousandths of an em, applied before the glyph is loaded.  Only the
+/// generic substitute faces need it: pdfium adjusts the design only for a
+/// built-in generic font (cfx_face.cpp:1188-1194).
+pub fn glyph_bitmap_mm(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u32,
+    em_to_device: [f64; 4],
+    hinted: bool,
+    lcd: bool,
+    mm: Option<(i32, f64)>,
 ) -> Option<GlyphBitmap> {
     FREETYPE.with(|state| {
         let mut state = state.borrow_mut();
@@ -280,6 +363,9 @@ pub fn glyph_bitmap(
             yx: fixed(em_to_device[1]),
             yy: fixed(em_to_device[3]),
         };
+        if let Some((weight, dest_width)) = mm {
+            unsafe { set_mm_design(library, face, gid, weight, dest_width) };
+        }
         unsafe {
             freetype_sys::FT_Set_Transform(face, &mut matrix, std::ptr::null_mut());
             let mut load_flags =
@@ -373,6 +459,56 @@ pub fn glyph_index(font_data: &[u8], face_index: u32, ch: char) -> Option<u32> {
         (index != 0).then_some(index)
     })
 }
+/// Maps a PostScript glyph name to the face's glyph index
+/// (FT_Get_Name_Index).  A Type 1 face has no Unicode charmap, so this is how
+/// its glyphs are addressed, the same way pdfium resolves a Type 1 substitute
+/// (its /Encoding yields a glyph name, not a codepoint).
+pub fn glyph_index_by_name(font_data: &[u8], face_index: u32, name: &str) -> Option<u32> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut buffer = Vec::with_capacity(name.len() + 1);
+    buffer.extend_from_slice(name.as_bytes());
+    buffer.push(0);
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        let library = *state.library.get_or_insert_with(|| {
+            let mut library: freetype_sys::FT_Library = std::ptr::null_mut();
+            if unsafe { freetype_sys::FT_Init_FreeType(&mut library) } != 0 {
+                return std::ptr::null_mut();
+            }
+            library
+        });
+        if library.is_null() {
+            return None;
+        }
+        let key = (font_data.as_ptr() as usize, face_index);
+        let face = if let Some(entry) = state.faces.get(&key) {
+            entry.face
+        } else {
+            let mut face: freetype_sys::FT_Face = std::ptr::null_mut();
+            let error = unsafe {
+                freetype_sys::FT_New_Memory_Face(
+                    library,
+                    font_data.as_ptr(),
+                    font_data.len() as i64,
+                    face_index as i64,
+                    &mut face,
+                )
+            };
+            if error != 0 || face.is_null() {
+                return None;
+            }
+            unsafe { freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64) };
+            state.faces.insert(key, FaceEntry { face });
+            face
+        };
+        let index =
+            unsafe { freetype_sys::FT_Get_Name_Index(face, buffer.as_ptr() as *const _) };
+        (index != 0).then_some(index)
+    })
+}
+
 /// Drops a cached face when its font bytes go away (the address may be
 /// recycled by a different document).
     pub fn evict_face(font_data: &[u8]) {
