@@ -20,6 +20,7 @@ use std::collections::HashMap;
 
 /// One outline callback event, in 26.6 FreeType units divided by 64
 /// (i.e. text-space units for the requested size).
+#[derive(Debug, PartialEq)]
 pub enum OutlineEvent {
     MoveTo(f64, f64),
     LineTo(f64, f64),
@@ -148,6 +149,11 @@ pub fn glyph_outline_events(
             state.faces.insert(key, FaceEntry { face });
             face
         };
+        // The face may have been created by glyph_index/face_is_tricky; make
+        // sure the shared slot is at pdfium's fixed size before loading.
+        unsafe {
+            freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64);
+        }
         // The transform carries the requested size: matrix.a = scale / 64
         // in 16.16 (pdfium cfx_face.cpp:1182-1185).
         let fixed = |value: f64| (value / 64.0 * 65536.0).round() as i64;
@@ -200,6 +206,52 @@ pub fn glyph_outline_events(
     })
 }
 
+
+/// True when FreeType marks the face `FT_FACE_FLAG_TRICKY`: such fonts rely
+/// on their native bytecode interpreter, and pdfium's outline path hints only
+/// them (cfx_face.cpp:1326-1329: `FT_LOAD_NO_HINTING` unless
+/// `IsTtOt() && IsTricky()`).
+pub fn face_is_tricky(font_data: &[u8], face_index: u32) -> bool {
+    FREETYPE.with(|state| {
+        let mut state = state.borrow_mut();
+        let library = *state.library.get_or_insert_with(|| {
+            let mut library: freetype_sys::FT_Library = std::ptr::null_mut();
+            let error = unsafe { freetype_sys::FT_Init_FreeType(&mut library) };
+            if error != 0 {
+                return std::ptr::null_mut();
+            }
+            library
+        });
+        if library.is_null() {
+            return false;
+        }
+        let key = (font_data.as_ptr() as usize, face_index);
+        let face = if let Some(entry) = state.faces.get(&key) {
+            entry.face
+        } else {
+            let mut face: freetype_sys::FT_Face = std::ptr::null_mut();
+            let error = unsafe {
+                freetype_sys::FT_New_Memory_Face(
+                    library,
+                    font_data.as_ptr(),
+                    font_data.len() as i64,
+                    face_index as i64,
+                    &mut face,
+                )
+            };
+            if error != 0 || face.is_null() {
+                return false;
+            }
+            // Keep the shared cache at pdfium's fixed 64 px size so a later
+            // bitmap or outline call reusing this face is not hinted/scaled
+            // at the default size.
+            unsafe { freetype_sys::FT_Set_Pixel_Sizes(face, 64, 64) };
+            state.faces.insert(key, FaceEntry { face });
+            face
+        };
+        unsafe { freetype_sys::FT_IS_TRICKY(face) }
+    })
+}
 
 /// Sets a multiple-master face's design coordinates the way pdfium does for a
 /// generic substitute (cfx_face.cpp:2095-2130 AdjustVariationParams): the
@@ -601,5 +653,35 @@ mod tests {
         assert!(!bitmap.lcd);
         assert_eq!(bitmap.pitch, bitmap.width);
         assert!(bitmap.data.iter().any(|value| *value != 0));
+    }
+
+    fn tricky_font() -> &'static [u8] {
+        include_bytes!("../tests/data/tricky.ttf")
+    }
+
+    #[test]
+    fn freetype_flags_only_the_tricky_test_face() {
+        assert!(face_is_tricky(tricky_font(), 0));
+        assert!(!face_is_tricky(&liberation_sans(), 0));
+    }
+
+    #[test]
+    fn hinting_changes_an_ordinary_outline() {
+        // A TRICKY face ignores FT_LOAD_NO_HINTING (FreeType needs both
+        // NO_HINTING and NO_AUTOHINT to disable it), so the switch is proven
+        // on an ordinary face instead.
+        let data = liberation_sans();
+        let gid = glyph_index(&data, 0, 'H').expect("glyph index");
+        let hinted = glyph_outline_events(&data, gid, 64.0, true).expect("hinted outline");
+        let unhinted = glyph_outline_events(&data, gid, 64.0, false).expect("unhinted outline");
+        assert_ne!(hinted, unhinted);
+    }
+
+    #[test]
+    fn tricky_face_still_produces_a_hinted_outline() {
+        let data = tricky_font();
+        let gid = glyph_index(data, 0, 'A').expect("glyph index");
+        let events = glyph_outline_events(data, gid, 64.0, true).expect("tricky outline");
+        assert!(!events.is_empty());
     }
 }
