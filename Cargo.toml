@@ -1,9 +1,17 @@
 [package]
 name = "torcular-freetype"
+description = "FreeType outline hinting bridge (pdfium's glyph pipeline); the only crate that touches the C API."
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "FreeType outline hinting bridge (pdfium's glyph pipeline); the only crate that touches the C API."
+repository = "https://github.com/typographia/torcular-freetype"
+rust-version = "1.88"
 
 [dependencies]
 freetype-sys = "0.20"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
