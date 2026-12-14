@@ -7,7 +7,7 @@
 //! load hinted (`FT_LOAD_NO_BITMAP | FT_LOAD_PEDANTIC`, no NO_HINTING)
 //! while CFF/Type1 faces add `FT_LOAD_NO_HINTING`, and FreeType applies
 //! `FT_Set_Transform` after hinting.  This crate reproduces exactly that
-//! for Torcular's TrueType outlines and nothing else — the rasteriser
+//! for Torcular's TrueType outlines and nothing else —the rasteriser
 //! stays Torcular's.
 //!
 //! This is the only crate allowed to touch the FreeType C API (the
@@ -104,7 +104,7 @@ extern "C" fn cubic_to(
 /// hinted (or unhinted) outline events in text-space units.  `scale` is
 /// the requested em size; the face sits at 64px and the transform carries
 /// `scale / 64`, mirroring pdfium's fixed-size face + matrix.  `hinted`
-/// mirrors pdfium's `IsTtOt()` gate (TrueType hints, CFF does not) — the
+/// mirrors pdfium's `IsTtOt()` gate (TrueType hints, CFF does not) —the
 /// caller decides.
 pub fn glyph_outline_events(
     font_data: &[u8],
@@ -134,7 +134,7 @@ pub fn glyph_outline_events(
                 freetype_sys::FT_New_Memory_Face(
                     library,
                     font_data.as_ptr(),
-                    font_data.len() as i64,
+                    font_data.len() as freetype_sys::FT_Long,
                     0,
                     &mut face,
                 )
@@ -156,7 +156,7 @@ pub fn glyph_outline_events(
         }
         // The transform carries the requested size: matrix.a = scale / 64
         // in 16.16 (pdfium cfx_face.cpp:1182-1185).
-        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as i64;
+        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as freetype_sys::FT_Long;
         let mut matrix = freetype_sys::FT_Matrix {
             xx: fixed(scale),
             xy: 0,
@@ -234,8 +234,8 @@ pub fn face_is_tricky(font_data: &[u8], face_index: u32) -> bool {
                 freetype_sys::FT_New_Memory_Face(
                     library,
                     font_data.as_ptr(),
-                    font_data.len() as i64,
-                    face_index as i64,
+                    font_data.len() as freetype_sys::FT_Long,
+                    face_index as freetype_sys::FT_Long,
                     &mut face,
                 )
             };
@@ -290,8 +290,8 @@ unsafe fn set_mm_design(
         def1 as freetype_sys::FT_Fixed,
     ];
     if dest_width > 0.0 {
-        let upem = i64::from((*face).units_per_EM).max(1);
-        let advance = |coords: &mut [freetype_sys::FT_Fixed; 2]| -> i64 {
+        let upem = freetype_sys::FT_Long::from((*face).units_per_EM).max(1);
+        let advance = |coords: &mut [freetype_sys::FT_Fixed; 2]| -> freetype_sys::FT_Long {
             freetype_sys::FT_Set_MM_Design_Coordinates(face, 2, coords.as_ptr());
             freetype_sys::FT_Load_Glyph(
                 face,
@@ -303,14 +303,14 @@ unsafe fn set_mm_design(
             if glyph.is_null() {
                 return 0;
             }
-            i64::from((*glyph).metrics.horiAdvance) * 1000 / upem
+            freetype_sys::FT_Long::from((*glyph).metrics.horiAdvance) * 1000 / upem
         };
         coords[1] = min1 as freetype_sys::FT_Fixed;
         let min_width = advance(&mut coords);
         coords[1] = max1 as freetype_sys::FT_Fixed;
         let max_width = advance(&mut coords);
         if min_width != max_width {
-            let target = dest_width.round() as i64;
+            let target = dest_width.round() as freetype_sys::FT_Long;
             coords[1] = (min1
                 + (max1 - min1) * (target - min_width) / (max_width - min_width))
                 as freetype_sys::FT_Fixed;
@@ -394,8 +394,8 @@ pub fn glyph_bitmap_mm(
                 freetype_sys::FT_New_Memory_Face(
                     library,
                     font_data.as_ptr(),
-                    font_data.len() as i64,
-                    face_index as i64,
+                    font_data.len() as freetype_sys::FT_Long,
+                    face_index as freetype_sys::FT_Long,
                     &mut face,
                 )
             };
@@ -408,7 +408,7 @@ pub fn glyph_bitmap_mm(
             state.faces.insert(key, FaceEntry { face });
             face
         };
-        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as i64;
+        let fixed = |value: f64| (value / 64.0 * 65536.0).round() as freetype_sys::FT_Long;
         let mut matrix = freetype_sys::FT_Matrix {
             xx: fixed(em_to_device[0]),
             xy: fixed(em_to_device[2]),
@@ -495,8 +495,8 @@ pub fn glyph_index(font_data: &[u8], face_index: u32, ch: char) -> Option<u32> {
                 freetype_sys::FT_New_Memory_Face(
                     library,
                     font_data.as_ptr(),
-                    font_data.len() as i64,
-                    face_index as i64,
+                    font_data.len() as freetype_sys::FT_Long,
+                    face_index as freetype_sys::FT_Long,
                     &mut face,
                 )
             };
@@ -543,8 +543,8 @@ pub fn glyph_index_by_name(font_data: &[u8], face_index: u32, name: &str) -> Opt
                 freetype_sys::FT_New_Memory_Face(
                     library,
                     font_data.as_ptr(),
-                    font_data.len() as i64,
-                    face_index as i64,
+                    font_data.len() as freetype_sys::FT_Long,
+                    face_index as freetype_sys::FT_Long,
                     &mut face,
                 )
             };
