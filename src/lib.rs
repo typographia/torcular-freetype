@@ -48,20 +48,14 @@ struct FtState {
 extern "C" fn move_to(to: *const freetype_sys::FT_Vector, user: *mut std::ffi::c_void) -> i32 {
     let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
     let to = unsafe { &*to };
-    events.push(OutlineEvent::MoveTo(
-        to.x as f64 / 64.0,
-        to.y as f64 / 64.0,
-    ));
+    events.push(OutlineEvent::MoveTo(to.x as f64 / 64.0, to.y as f64 / 64.0));
     0
 }
 
 extern "C" fn line_to(to: *const freetype_sys::FT_Vector, user: *mut std::ffi::c_void) -> i32 {
     let events = unsafe { &mut *(user as *mut Vec<OutlineEvent>) };
     let to = unsafe { &*to };
-    events.push(OutlineEvent::LineTo(
-        to.x as f64 / 64.0,
-        to.y as f64 / 64.0,
-    ));
+    events.push(OutlineEvent::LineTo(to.x as f64 / 64.0, to.y as f64 / 64.0));
     0
 }
 
@@ -166,8 +160,7 @@ pub fn glyph_outline_events(
         let mut zero = freetype_sys::FT_Vector { x: 0, y: 0 };
         unsafe {
             freetype_sys::FT_Set_Transform(face, &mut matrix, &mut zero);
-            let mut load_flags =
-                freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
+            let mut load_flags = freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
             if !hinted {
                 load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
             }
@@ -196,8 +189,7 @@ pub fn glyph_outline_events(
             };
             let mut events: Vec<OutlineEvent> = Vec::new();
             let user = &mut events as *mut Vec<OutlineEvent> as *mut std::ffi::c_void;
-            let error =
-                freetype_sys::FT_Outline_Decompose(outline, &funcs, user);
+            let error = freetype_sys::FT_Outline_Decompose(outline, &funcs, user);
             if error != 0 {
                 return None;
             }
@@ -205,7 +197,6 @@ pub fn glyph_outline_events(
         }
     })
 }
-
 
 /// True when FreeType marks the face `FT_FACE_FLAG_TRICKY`: such fonts rely
 /// on their native bytecode interpreter, and pdfium's outline path hints only
@@ -296,8 +287,7 @@ unsafe fn set_mm_design(
             freetype_sys::FT_Load_Glyph(
                 face,
                 gid,
-                freetype_sys::FT_LOAD_NO_SCALE
-                    | freetype_sys::FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH,
+                freetype_sys::FT_LOAD_NO_SCALE | freetype_sys::FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH,
             );
             let glyph = (*face).glyph;
             if glyph.is_null() {
@@ -311,8 +301,7 @@ unsafe fn set_mm_design(
         let max_width = advance(&mut coords);
         if min_width != max_width {
             let target = dest_width.round() as freetype_sys::FT_Long;
-            coords[1] = (min1
-                + (max1 - min1) * (target - min_width) / (max_width - min_width))
+            coords[1] = (min1 + (max1 - min1) * (target - min_width) / (max_width - min_width))
                 as freetype_sys::FT_Fixed;
         }
     }
@@ -420,8 +409,7 @@ pub fn glyph_bitmap_mm(
         }
         unsafe {
             freetype_sys::FT_Set_Transform(face, &mut matrix, std::ptr::null_mut());
-            let mut load_flags =
-                freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
+            let mut load_flags = freetype_sys::FT_LOAD_NO_BITMAP | freetype_sys::FT_LOAD_PEDANTIC;
             if !hinted {
                 load_flags |= freetype_sys::FT_LOAD_NO_HINTING;
             }
@@ -435,10 +423,7 @@ pub fn glyph_bitmap_mm(
                 return None;
             }
             if lcd {
-                freetype_sys::FT_Library_SetLcdFilter(
-                    library,
-                    freetype_sys::FT_LCD_FILTER_DEFAULT,
-                );
+                freetype_sys::FT_Library_SetLcdFilter(library, freetype_sys::FT_LCD_FILTER_DEFAULT);
             }
             let mode = if lcd {
                 freetype_sys::FT_RENDER_MODE_LCD
@@ -555,19 +540,23 @@ pub fn glyph_index_by_name(font_data: &[u8], face_index: u32, name: &str) -> Opt
             state.faces.insert(key, FaceEntry { face });
             face
         };
-        let index =
-            unsafe { freetype_sys::FT_Get_Name_Index(face, buffer.as_ptr() as *const _) };
+        let index = unsafe { freetype_sys::FT_Get_Name_Index(face, buffer.as_ptr() as *const _) };
         (index != 0).then_some(index)
     })
 }
 
 /// Drops a cached face when its font bytes go away (the address may be
 /// recycled by a different document).
-    pub fn evict_face(font_data: &[u8]) {
+pub fn evict_face(font_data: &[u8]) {
     FREETYPE.with(|state| {
         let mut state = state.borrow_mut();
         let ptr = font_data.as_ptr() as usize;
-        let keys: Vec<_> = state.faces.keys().filter(|(p, _)| *p == ptr).copied().collect();
+        let keys: Vec<_> = state
+            .faces
+            .keys()
+            .filter(|(p, _)| *p == ptr)
+            .copied()
+            .collect();
         for key in keys {
             if let Some(entry) = state.faces.remove(&key) {
                 unsafe {
@@ -594,13 +583,16 @@ mod tests {
     fn lcd_bitmap_has_three_bytes_per_pixel() {
         let data = liberation_sans();
         let gid = glyph_index(&data, 0, 'A').expect("glyph index");
-        let bitmap = glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], true, true)
-            .expect("lcd bitmap");
+        let bitmap =
+            glyph_bitmap(&data, 0, gid, [48.0, 0.0, 0.0, 48.0], true, true).expect("lcd bitmap");
         assert!(bitmap.lcd);
         assert!(bitmap.width > 0 && bitmap.rows > 0);
         assert_eq!(bitmap.width % 3, 0);
         assert!(bitmap.pitch >= bitmap.width);
-        assert_eq!(bitmap.data.len(), bitmap.pitch as usize * bitmap.rows as usize);
+        assert_eq!(
+            bitmap.data.len(),
+            bitmap.pitch as usize * bitmap.rows as usize
+        );
         assert!(bitmap.data.iter().any(|value| *value != 0));
     }
 
@@ -614,7 +606,10 @@ mod tests {
         // Bare CFF has no cmap; glyph 1 must still rasterise through the
         // CFF driver.
         let bitmap = glyph_bitmap(&data, 0, 1, [32.0, 0.0, 0.0, 32.0], false, false);
-        eprintln!("bare cff bitmap: {:?}", bitmap.as_ref().map(|b| (b.width, b.rows)));
+        eprintln!(
+            "bare cff bitmap: {:?}",
+            bitmap.as_ref().map(|b| (b.width, b.rows))
+        );
         assert!(bitmap.is_some());
     }
 
