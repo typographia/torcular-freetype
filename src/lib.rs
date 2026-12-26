@@ -327,6 +327,27 @@ pub struct GlyphBitmap {
     pub data: Vec<u8>,
 }
 
+/// One rasterised glyph bitmap borrowing a caller-owned scratch buffer.
+/// The fields have the same meaning as [`GlyphBitmap`].
+pub struct GlyphBitmapRef<'a> {
+    pub width: u32,
+    pub rows: u32,
+    pub pitch: u32,
+    pub left: i32,
+    pub top: i32,
+    pub lcd: bool,
+    pub data: &'a [u8],
+}
+
+struct GlyphBitmapMeta {
+    width: u32,
+    rows: u32,
+    pitch: u32,
+    left: i32,
+    top: i32,
+    lcd: bool,
+}
+
 /// Rasterises `gid` the way pdfium does: the face sits at 64px, the
 /// requested glyph transform rides in `FT_Set_Transform` (em units ->
 /// device pixels, divided by 64 in 16.16), hinted TrueType faces load
@@ -362,6 +383,75 @@ pub fn glyph_bitmap_mm(
     lcd: bool,
     mm: Option<(i32, f64)>,
 ) -> Option<GlyphBitmap> {
+    let mut data = Vec::new();
+    let meta = rasterise_glyph_bitmap(
+        font_data,
+        face_index,
+        gid,
+        em_to_device,
+        hinted,
+        lcd,
+        mm,
+        &mut data,
+    )?;
+    Some(GlyphBitmap {
+        width: meta.width,
+        rows: meta.rows,
+        pitch: meta.pitch,
+        left: meta.left,
+        top: meta.top,
+        lcd: meta.lcd,
+        data,
+    })
+}
+
+/// Rasterises into `data`, clearing and reusing its allocation instead of
+/// returning an owned buffer.  Repeated glyph draws can keep one scratch
+/// `Vec` per thread and pay no per-glyph allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn glyph_bitmap_mm_into<'a>(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u32,
+    em_to_device: [f64; 4],
+    hinted: bool,
+    lcd: bool,
+    mm: Option<(i32, f64)>,
+    data: &'a mut Vec<u8>,
+) -> Option<GlyphBitmapRef<'a>> {
+    let meta = rasterise_glyph_bitmap(
+        font_data,
+        face_index,
+        gid,
+        em_to_device,
+        hinted,
+        lcd,
+        mm,
+        data,
+    )?;
+    Some(GlyphBitmapRef {
+        width: meta.width,
+        rows: meta.rows,
+        pitch: meta.pitch,
+        left: meta.left,
+        top: meta.top,
+        lcd: meta.lcd,
+        data: data.as_slice(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterise_glyph_bitmap(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u32,
+    em_to_device: [f64; 4],
+    hinted: bool,
+    lcd: bool,
+    mm: Option<(i32, f64)>,
+    data: &mut Vec<u8>,
+) -> Option<GlyphBitmapMeta> {
+    data.clear();
     FREETYPE.with(|state| {
         let mut state = state.borrow_mut();
         let library = *state.library.get_or_insert_with(|| {
@@ -442,16 +532,16 @@ pub fn glyph_bitmap_mm(
                 return None;
             }
             let pitch = bitmap.pitch.unsigned_abs();
-            let bytes = pitch as usize * bitmap.rows as usize;
-            let data = std::slice::from_raw_parts(bitmap.buffer, bytes).to_vec();
-            Some(GlyphBitmap {
+            let pixels =
+                std::slice::from_raw_parts(bitmap.buffer, pitch as usize * bitmap.rows as usize);
+            data.extend_from_slice(pixels);
+            Some(GlyphBitmapMeta {
                 width: bitmap.width as u32,
                 rows: bitmap.rows as u32,
                 pitch,
                 left: (*slot).bitmap_left,
                 top: (*slot).bitmap_top,
                 lcd: u32::from(bitmap.pixel_mode as u8) == freetype_sys::FT_PIXEL_MODE_LCD,
-                data,
             })
         }
     })
@@ -648,6 +738,39 @@ mod tests {
         assert!(!bitmap.lcd);
         assert_eq!(bitmap.pitch, bitmap.width);
         assert!(bitmap.data.iter().any(|value| *value != 0));
+    }
+
+    #[test]
+    fn glyph_bitmap_mm_into_matches_owned_and_reuses_its_buffer() {
+        let font = liberation_sans();
+        let gid = glyph_index(&font, 0, 'A').expect("glyph index");
+        let matrix = [48.0, 0.0, 0.0, 48.0];
+        let owned = glyph_bitmap(&font, 0, gid, matrix, true, true).expect("owned bitmap");
+        let mut scratch = Vec::new();
+        for _ in 0..2 {
+            let borrowed =
+                glyph_bitmap_mm_into(&font, 0, gid, matrix, true, true, None, &mut scratch)
+                    .expect("borrowed bitmap");
+            assert_eq!(borrowed.width, owned.width);
+            assert_eq!(borrowed.rows, owned.rows);
+            assert_eq!(borrowed.pitch, owned.pitch);
+            assert_eq!(borrowed.left, owned.left);
+            assert_eq!(borrowed.top, owned.top);
+            assert_eq!(borrowed.lcd, owned.lcd);
+            assert_eq!(borrowed.data, owned.data.as_slice());
+        }
+        let capacity = scratch.capacity();
+        glyph_bitmap_mm_into(&font, 0, gid, matrix, true, true, None, &mut scratch)
+            .expect("third bitmap");
+        assert_eq!(
+            scratch.capacity(),
+            capacity,
+            "reusing the scratch must not allocate again"
+        );
+        let missing =
+            glyph_bitmap_mm_into(&font, 0, u32::MAX, matrix, true, true, None, &mut scratch);
+        assert!(missing.is_none());
+        assert!(scratch.is_empty());
     }
 
     fn tricky_font() -> &'static [u8] {
